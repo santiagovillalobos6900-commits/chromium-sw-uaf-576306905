@@ -1,0 +1,14 @@
+[ServiceWorker] Fix potential UAF in DispatchFetchEvent for kRaceNetworkAndCache
+
+In ServiceWorkerSubresourceLoader::DispatchFetchEvent(), the
+kRaceNetworkAndCache case calls CallCacheStorageMatch() and breaks out
+of the switch instead of returning early like kCache. If
+CallCacheStorageMatch() runs its callback synchronously and destroys
+`this` via OnFallback(), execution continues after the switch and
+accesses freed member pointers (`controller_connector_` and
+`response_head_`).
+
+Capture a WeakPtr before calling CallCacheStorageMatch() and return
+early if the loader was destroyed.
+
+Bug: 576306905
