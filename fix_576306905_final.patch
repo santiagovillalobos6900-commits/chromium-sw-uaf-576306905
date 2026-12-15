@@ -26,13 +26,13 @@ index f65997e925..53e6bfefea 100644
      }
    }
 diff --git a/content/renderer/service_worker/service_worker_subresource_loader_unittest.cc b/content/renderer/service_worker/service_worker_subresource_loader_unittest.cc
-index 4013401476..a994820521 100644
+index 4013401476..3e2599dc83 100644
 --- a/content/renderer/service_worker/service_worker_subresource_loader_unittest.cc
 +++ b/content/renderer/service_worker/service_worker_subresource_loader_unittest.cc
-@@ -1902,6 +1902,54 @@ TEST_F(ServiceWorkerSubresourceLoaderTest, TimingAllowPassedByResponseType) {
-               client->response_head()->timing_allow_passed);
+@@ -1903,6 +1903,55 @@ TEST_F(ServiceWorkerSubresourceLoaderTest, TimingAllowPassedByResponseType) {
    }
  }
+ 
 +// Regression test for https://crbug.com: verifies that
 +// ServiceWorkerSubresourceLoader::DispatchFetchEvent does not access `this`
 +// after `CallCacheStorageMatch` synchronously triggers loader deletion when
@@ -81,6 +81,7 @@ index 4013401476..a994820521 100644
 +  StartRequest(factory, request, &loader, &client);
 +  client->RunUntilComplete();
 +}
- 
++
  TEST_F(ServiceWorkerSubresourceLoaderTest, SRIMessageSignatureRejected) {
    fake_controller_.RespondWithBlobAndHeaders(
+       std::nullopt, "sample text",
