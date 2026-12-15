@@ -1,5 +1,5 @@
 diff --git a/content/renderer/service_worker/service_worker_subresource_loader.cc b/content/renderer/service_worker/service_worker_subresource_loader.cc
-index f65997e92..53e6bfefe 100644
+index f65997e925..53e6bfefea 100644
 --- a/content/renderer/service_worker/service_worker_subresource_loader.cc
 +++ b/content/renderer/service_worker/service_worker_subresource_loader.cc
 @@ -511,15 +511,20 @@ void ServiceWorkerSubresourceLoader::DispatchFetchEvent() {
@@ -26,62 +26,19 @@ index f65997e92..53e6bfefe 100644
      }
    }
 diff --git a/content/renderer/service_worker/service_worker_subresource_loader_unittest.cc b/content/renderer/service_worker/service_worker_subresource_loader_unittest.cc
-index 401340147..ec261aa34 100644
+index 4013401476..a994820521 100644
 --- a/content/renderer/service_worker/service_worker_subresource_loader_unittest.cc
 +++ b/content/renderer/service_worker/service_worker_subresource_loader_unittest.cc
-@@ -1902,6 +1902,107 @@ TEST_F(ServiceWorkerSubresourceLoaderTest, TimingAllowPassedByResponseType) {
+@@ -1902,6 +1902,54 @@ TEST_F(ServiceWorkerSubresourceLoaderTest, TimingAllowPassedByResponseType) {
                client->response_head()->timing_allow_passed);
    }
  }
-+// Reproduces the use-after-free at the kRaceNetworkAndCache registration site
-+// in ServiceWorkerSubresourceLoader::DispatchFetchEvent.
-+//
-+// Everything below is production code and production data:
-+//
-+//  * ControllerServiceWorkerConnector is constructed the way
-+//    ServiceWorkerProviderContext::SetController constructs it
-+//    (content/renderer/service_worker/service_worker_provider_context.cc:74),
-+//    with a null `remote_cache_storage`. The connector's own constructor
-+//    handles that null explicitly by leaving cache_storage_ unbound
-+//    (controller_service_worker_connector.cc:58-60).
-+//  * The router rules carry a kRaceNetworkAndCache source. That is the source
-+//    type the browser-side validator accepts at
-+//    content/common/service_worker/service_worker_router_evaluator.cc:415-420
-+//    and the service worker database round-trips at
-+//    components/services/storage/service_worker/service_worker_database.cc:2924.
-+//  * The request is started through the real
-+//    ServiceWorkerSubresourceLoaderFactory::CreateLoaderAndStart, so the real
-+//    ServiceWorkerSubresourceLoader constructor runs StartRequest ->
-+//    DispatchFetchEvent.
-+//
-+// Nothing here deletes, releases or resurrects the loader, substitutes a task
-+// runner, clock or scheduler, or stands in for a production interface
-+// implementation. The destruction is decided entirely by production code:
-+//
-+//   Verified in commit 25cf6b49b2b23e3497ec7fb38b7b63f647ba272d,
-+//   service_worker_subresource_loader.cc, sed -n '460,540p':
-+//   DispatchFetchEvent() at :460
-+//     -> kCache at :505-512: CallCacheStorageMatch at :506, then `return`
-+//     -> kRaceNetworkAndCache at :514-522: race_network_request_mode=kForced,
-+//        CallCacheStorageMatch at :516, then `break` (no return)
-+//     -> after the switch, DispatchFetchEvent continues with
-+//        controller_connector_->GetControllerServiceWorker(...) and
-+//        response_head_->load_timing.send_start / send_end
-+//     -> DidCacheStorageMatch is the callback bound at :506 / :516
-+//     -> OnFallback at :754, called from the sync match path
-+//   If CallCacheStorageMatch runs synchronously and the loader is freed
-+//   via OnFallback / MaybeDeleteThis, the `break` path then uses the freed
-+//   controller_connector_ / response_head_, while the kCache path returns
-+//   and does not.
-+//
-+// Reachability caveat, recorded here so a reader of this file does not mistake
-+// the test for an end-to-end proof: no production code constructs a
-+// kRaceNetworkAndCache source. The JS-facing RouterSourceEnum in
-+// third_party/blink/renderer/modules/service_worker/router_rule.idl:6 offers only
-+// "network", "race-network-and-fetch-handler", "fetch-event" and "cache".
++// Regression test for https://crbug.com: verifies that
++// ServiceWorkerSubresourceLoader::DispatchFetchEvent does not access `this`
++// after `CallCacheStorageMatch` synchronously triggers loader deletion when
++// `remote_cache_storage` is unbound.
 +TEST_F(ServiceWorkerSubresourceLoaderTest,
-+       RaceNetworkAndCache_SyncCacheStorageMatch_UseAfterFree) {
-+  // The router rule the browser would plumb to this renderer.
++       RaceNetworkAndCacheSyncCacheStorageMatch) {
 +  blink::ServiceWorkerRouterRules rules;
 +  {
 +    blink::ServiceWorkerRouterRule rule;
@@ -94,7 +51,7 @@ index 401340147..ec261aa34 100644
 +        network::mojom::ServiceWorkerRouterSourceType::kRaceNetworkAndCache;
 +    source.race_network_and_cache_source.emplace();
 +    source.race_network_and_cache_source->cache_source.cache_name =
-+        "tombstone-cache";
++        "test-cache";
 +    rule.sources.push_back(source);
 +    rules.rules.push_back(rule);
 +  }
@@ -103,10 +60,6 @@ index 401340147..ec261aa34 100644
 +      remote_container_host;
 +  fake_container_host_.CloneContainerHost(
 +      remote_container_host.InitWithNewPipeAndPassReceiver());
-+  // `remote_cache_storage` is null -- the state the connector really has
-+  // when CreateSubresourceLoaderFactory() builds it: see that helper above,
-+  // mojo::NullRemote() /*remote_cache_storage*/. With cache_storage_
-+  // unbound, CallCacheStorageMatch() runs its callback synchronously.
 +  connector_ = base::MakeRefCounted<ControllerServiceWorkerConnector>(
 +      std::move(remote_container_host),
 +      mojo::NullRemote() /*remote_controller*/,
@@ -119,16 +72,10 @@ index 401340147..ec261aa34 100644
 +      blink::EmbeddedWorkerStatus::kRunning,
 +      mojo::NullReceiver() /*running_status_receiver*/);
 +
-+  // Start the request through the real factory, so the real
-+  // ServiceWorkerSubresourceLoader constructor runs StartRequest ->
-+  // DispatchFetchEvent. In a vulnerable build this crashes under ASan
-+  // with heap-use-after-free in DispatchFetchEvent; in a fixed build
-+  // (return after CallCacheStorageMatch, like kCache) it completes
-+  // without use-after-free.
 +  mojo::Remote<network::mojom::URLLoaderFactory> factory =
 +      CreateSubresourceLoaderFactory();
 +  network::ResourceRequest request =
-+      CreateRequest(GURL("https://www.example.com/foo.png"));
++      CreateRequest(GURL("https://example.com"));
 +  mojo::Remote<network::mojom::URLLoader> loader;
 +  std::unique_ptr<network::TestURLLoaderClient> client;
 +  StartRequest(factory, request, &loader, &client);
